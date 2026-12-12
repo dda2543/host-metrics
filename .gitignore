@@ -1,5 +1,8 @@
 # личные значения хоста — только рядом с host.env, в git не попадают
 deploy/host.env.local
 
+# адреса скрейпимых машин: allowlist firewall'а, пример — deploy/targets.txt
+deploy/targets.local.txt
+
 # рендер (юниты, nft) — результат install.sh, не источник
 build/

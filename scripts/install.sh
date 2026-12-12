@@ -133,15 +133,48 @@ else
   say "юнит включён: systemctl --user status node-exporter"
 fi
 
-# --- firewall: рендерим, применяет человек ---
+# --- firewall: рендерим allowlist целей, применяет человек ---
 if [ "$DRY" = 0 ]; then mkdir -p "$BUILD"; fi
-render_nft() { sed "s|@HOSTVIEW_SUBNET@|$HOSTVIEW_SUBNET|g" "$1"; }
+
+# Список целей для allowlist. Пустой = наружу не проходит ничего (безопасно по умолчанию).
+TARGETS_FILE="$ROOT/deploy/targets.local.txt"
+TARGET_ELEMENTS=""
+TARGET_COUNT=0
+if [ -f "$TARGETS_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"; line="$(printf '%s' "$line" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+    if [ -z "$line" ]; then continue; fi
+    ip="${line%% *}"; port="${line##* }"
+    if ! printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || ! printf '%s' "$port" | grep -Eq '^[0-9]+$'; then
+      echo "targets.local.txt: не понимаю строку '$line' — формат '<ipv4> <порт>'" >&2
+      exit 1
+    fi
+    TARGET_ELEMENTS="$TARGET_ELEMENTS $ip . $port,"
+    TARGET_COUNT=$((TARGET_COUNT+1))
+  done < "$TARGETS_FILE"
+  TARGET_ELEMENTS="${TARGET_ELEMENTS%,}"
+else
+  say "нет deploy/targets.local.txt — allowlist пуст: VM не достанет ни одной цели вне сервера стенда."
+  say "Пример формата: deploy/targets.txt"
+fi
+# nft не принимает пустой set — оставляем недостижимую заглушку, правило от этого не мягче.
+[ -n "$TARGET_ELEMENTS" ] || TARGET_ELEMENTS="0.0.0.0 . 1"
+
+render_nft() {
+  sed -e "s|@HOSTVIEW_SUBNET@|$HOSTVIEW_SUBNET|g" -e "s|@HOSTVIEW_TARGETS@|$TARGET_ELEMENTS|g" "$1"
+}
 if [ "$DRY" = 0 ]; then
   render_nft "$ROOT/deploy/nftables/hostview.nft" > "$BUILD/hostview.nft"
 fi
 say ""
-say "ИЗОЛЯЦИЯ. podman для сети без Internal ставит masquerade — VM получила бы выход наружу."
-say "Возвращает ограничение nft-правило (это root, применяет человек):"
+if [ "$DRY" = 1 ]; then
+  say "nft-правило было бы таким:"
+  render_nft "$ROOT/deploy/nftables/hostview.nft" | sed 's/^/  | /'
+  say ""
+fi
+say "ИЗОЛЯЦИЯ. Транспорт pull: у VM появляется маршрут в LAN. Держит его на месте allowlist —"
+say "разрешены только целей: $TARGET_COUNT, остальное наружу (и интернет в том числе) — drop."
+say "Правило — root, применяет человек:"
 say "    sudo nft -f $BUILD/hostview.nft"
 say ""
 say "Дальше: правка основного репозитория (сеть hostview + второй Network у VM + job 'host')"
