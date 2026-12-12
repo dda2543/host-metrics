@@ -58,6 +58,21 @@ run "podman ps --format '{{.Names}}  {{.Status}}  {{.Networks}}'"
 echo "  Ожидаем: monitoring internal=true; у victoria-metrics появится вторая сеть (hostview)"
 echo "  после правки основного репозитория. Сейчас её нет — это нормально."
 
+sec "ЧТО НУЖНО СХЕМЕ C — ЗАВИСИМОСТИ ЭТОЙ МАШИНЫ"
+need() { if eval "$2" >/dev/null 2>&1; then printf '  ok    %s\n' "$1"; else printf '  НЕТ   %s — %s\n' "$1" "$3"; fi; }
+need "systemd (user-юниты)"            'systemctl --user is-system-running' "без systemd юнит не поставить (OpenRC/runit — нет)"
+need "linger (юнит без активной сессии)" "loginctl show-user '${USER:-$(id -un)}' -p Linger | grep -q yes" "loginctl enable-linger \$USER"
+need "cgroup v2 + memory (для MemoryMax)" 'grep -qw memory /sys/fs/cgroup/cgroup.controllers 2>/dev/null' "уберите MemoryMax из юнита; на Pi контроллер выключают bootargs"
+need "podman"                           'command -v podman' "стенд на нём и так не встанет"
+need "nft (правило изоляции hostview)"  'command -v nft' "без него VM остаётся с маршрутом наружу — не применять схему до решения"
+need "iproute2 (ip)"                    'command -v ip' "юнит ждёт адрес моста через ip"
+need "wget или curl"                    'command -v wget || command -v curl' "нужен check.sh"
+need "PSI в ядре (collector.pressure)" '[ -d /proc/pressure ]' "старое ядро: уберите pressure из NODE_EXPORTER_COLLECTORS"
+val "бэкенд сети podman" 'podman info --format "{{.Host.NetworkBackend}}" 2>/dev/null'
+echo "  нужен netavark: на cni имени host.containers.internal может не быть — тогда в scrape.yml"
+echo "  пишут адрес шлюза вместо имени"
+echo "  thermal-зон: $(ls -d /sys/class/thermal/thermal_zone* 2>/dev/null | wc -l) (на облачных ВМ обычно 0 — collector молчит, это не ошибка)"
+
 if [ "$NET_TEST" = 0 ]; then
   echo
   echo "Прогоните ещё: bash scripts/05-preflight.sh --net-test"

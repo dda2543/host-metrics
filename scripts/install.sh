@@ -75,11 +75,26 @@ fi
 if [ "$DRY" = 0 ]; then
   [ -x "$BIN" ] || { echo "бинарник не найден/не исполняемый: $BIN (нужен --tarball или --bin)" >&2; exit 1; }
   VER="$("$BIN" --version 2>&1 | head -1)"
+  # node_exporter публикуется под несколько архитектур, версия сама сообщает goarch — сверяем
+  # с хостом, чтобы не поставить amd64-бинарник на arm64 (и наоборот).
   GOARCH="$(printf '%s' "$VER" | sed -n 's/.*goarch: \([a-z0-9_]*\).*/\1/p')"
-  HOSTARCH="$(uname -m)"; case "$HOSTARCH" in aarch64) HOSTARCH=arm64;; x86_64) HOSTARCH=amd64;; esac
+  HOSTARCH="$(uname -m)"
+  case "$HOSTARCH" in
+    aarch64) HOSTARCH=arm64;;
+    x86_64)  HOSTARCH=amd64;;
+    armv7l|armv6l) HOSTARCH=arm;;
+    i386|i686) HOSTARCH=386;;
+  esac
   if [ -n "$GOARCH" ] && [ "$GOARCH" != "$HOSTARCH" ]; then
-    echo "архитектура бинарника ($GOARCH) не совпадает с хостом ($HOSTARCH) — ставьте правильный сборочный архив" >&2
-    exit 1
+    case "$HOSTARCH" in
+      arm64|amd64|arm|386)
+        echo "архитектура бинарника ($GOARCH) не совпадает с хостом ($HOSTARCH) — ставьте правильный сборочный архив" >&2
+        exit 1;;
+      *)
+        # Неизвестное соответствие uname -m → goarch (riscv64, mips…). Не блокируем:
+        # решение об архитектуре принимает человек, мы только предупреждаем.
+        say "ВНИМАНИЕ: не смогли сверить архитектуру (uname -m=$HOSTARCH, бинарник goarch=$GOARCH) — проверьте вручную.";;
+    esac
   fi
   say "бинарник: $BIN"
   say "версия:   $VER"

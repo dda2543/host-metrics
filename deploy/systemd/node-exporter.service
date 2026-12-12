@@ -10,7 +10,7 @@ Type=simple
 
 # Ждём адрес шлюза второй сети (до ~2 минут), иначе юнит упадёт на старте после ребута,
 # когда стенд ещё не поднялся: мост появляется только вместе с контейнером VictoriaMetrics.
-ExecStartPre=/bin/sh -c 'i=0; until ip -o addr show | grep -q "@HOSTVIEW_GATEWAY@"; do i=$((i+1)); [ "$i" -ge 60 ] && { echo "hostview: адрес @HOSTVIEW_GATEWAY@ не появился — стенд не поднялся?" >&2; exit 1; }; sleep 2; done'
+ExecStartPre=/bin/sh -c 'i=0; until ip -o -4 addr show | grep -q "@HOSTVIEW_GATEWAY@/"; do i=$((i+1)); [ "$i" -ge 60 ] && { echo "hostview: адрес @HOSTVIEW_GATEWAY@ не появился — стенд не поднялся?" >&2; exit 1; }; sleep 2; done'
 
 ExecStart=@NODE_EXPORTER_BIN@ \
   --web.listen-address=@NODE_EXPORTER_LISTEN@ \
