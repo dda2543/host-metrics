@@ -4,6 +4,9 @@
 VictoriaMetrics скрейпит через вторую сеть** (тоже решение владельца 2026-12-12).
 Связан с `/notes/project-monitoring.md` (стенд) и `/notes/HANDOFF.md` (состояние стенда).
 
+Репозиторий: `git@github.com:dda2543/host-metrics.git` (клон по читалке:
+https://github.com/dda2543/host-metrics). Ветка — `main`.
+
 ## Зачем
 
 Стенд пробирует только себя: `/metrics` четырёх компонентов + TCP-пробы blackbox по тем же
