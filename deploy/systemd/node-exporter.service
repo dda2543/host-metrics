@@ -1,0 +1,32 @@
+[Unit]
+Description=host-metrics: node_exporter — метрики железа в стенд
+Documentation=https://github.com/prometheus/node_exporter
+# Мост второй сети появляется, когда поднимается контейнер VictoriaMetrics, а порядок старта
+# user-юнитов не гарантирован. Поэтому не After= (ждать нечего), а цикл ожидания в ExecStartPre:
+# 60 попыток по 2 с — этого хватает на медленный старт стенда после ребута.
+
+[Service]
+Type=simple
+
+# Ждём адрес шлюза второй сети (до ~2 минут), иначе юнит упадёт на старте после ребута,
+# когда стенд ещё не поднялся: мост появляется только вместе с контейнером VictoriaMetrics.
+ExecStartPre=/bin/sh -c 'i=0; until ip -o addr show | grep -q "@HOSTVIEW_GATEWAY@"; do i=$((i+1)); [ "$i" -ge 60 ] && { echo "hostview: адрес @HOSTVIEW_GATEWAY@ не появился — стенд не поднялся?" >&2; exit 1; }; sleep 2; done'
+
+ExecStart=@NODE_EXPORTER_BIN@ \
+  --web.listen-address=@NODE_EXPORTER_LISTEN@ \
+  --collector.disable-defaults \
+  @NODE_EXPORTER_COLLECTOR_ARGS@
+
+Restart=always
+RestartSec=5s
+
+# --- права: ровно чтение /proc и /sys, ничего не пишем, root не нужен ---
+MemoryMax=@NODE_EXPORTER_MEMORY_LIMIT@
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

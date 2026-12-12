@@ -1,0 +1,24 @@
+# hostview.nft — возвращает стенду изоляцию, которую сняла не-internal сеть hostview.
+#
+# podman для сети без Internal сам ставит masquerade: контейнер VictoriaMetrics получил бы
+# маршрут наружу. Правило ниже это обнуляет — из подсети hostview разрешены соседи по сети
+# и сам хост (трафик до хоста — это INPUT, он не трогается), пересылка куда-либо — drop.
+#
+# Кладёт человек, это root. install.sh рендерит файл с подставленной подсетью и печатает
+# готовую команду. Снять:  nft delete table inet hostview
+#
+# Как проверить после применения:
+#   из контейнера в hostview — http://<адрес шлюза>:9100/metrics отдаёт данные;
+#   любой адрес наружу из того же контейнера — недоступен.
+
+table inet hostview {
+    chain guard {
+        type filter hook forward priority filter + 10; policy accept;
+
+        # соседям по сети (VM ↔ шлюз её же моста) — можно
+        ip saddr @HOSTVIEW_SUBNET@ ip daddr @HOSTVIEW_SUBNET@ accept
+
+        # всё остальное из hostview наружу — нельзя
+        ip saddr @HOSTVIEW_SUBNET@ drop
+    }
+}
