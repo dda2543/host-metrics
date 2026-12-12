@@ -1,34 +1,42 @@
 #!/usr/bin/env bash
-# install.sh — поставить node_exporter как user-юнит и подготовить firewall-фрагмент.
+# install.sh — поставить роль host-metrics на хост: node_exporter + vmagent (+ blackbox для llm).
 #
-#   bash scripts/install.sh --tarball ~/downloads/node_exporter-<ver>.linux-arm64.tar.gz
-#   bash scripts/install.sh --bin /path/to/node_exporter     # если бинарник уже где-то лежит
-#   bash scripts/install.sh --dry-run                        # только показать, что будет
-#   bash scripts/install.sh --uninstall                      # остановить, убрать юнит и бинарник
+#   bash scripts/install.sh --role server \
+#        --node-tarball    ~/downloads/node_exporter-<ver>.linux-arm64.tar.gz \
+#        --vmagent-tarball ~/downloads/vmagent-linux-arm64-<ver>.tar.gz
+#   bash scripts/install.sh --role monitoring-host --dry-run     # показать, что будет
+#   bash scripts/install.sh --uninstall                          # остановить и убрать юниты
 #
-# Root не нужен: юнит — пользовательский (~/.config/systemd/user), бинарник — в $HOME.
-# Root нужен человеку на одно: nft-правило, его скрипт только рендерит и подсказывает команду.
+# Root не нужен: юниты пользовательские (~/.config/systemd/user), бинарники в $HOME/.local/bin.
+# Root нужен человеку на одно — nft-правило на сервере мониторинга; скрипт его рендерит и
+# подсказывает команду.
 #
-# Версию не назначает репозиторий: она берётся из самого бинарника и сверяется с архитектурой
-# хоста. Так же, как с digest'ами образов стенда — «версия из головы» считается багом.
+# Версию не назначает репозиторий: она читается из бинарника, архитектура сверяется с хостом.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$HERE")"
 UNIT_DIR="$HOME/.config/systemd/user"
-UNIT="$UNIT_DIR/node-exporter.service"
+CONF_DIR="$HOME/.config/host-metrics"
 BUILD="$ROOT/build"
 
-TARBALL=""; BIN=""; DRY=0; UNINSTALL=0
+NODE_TARBALL=""; VMAGENT_TARBALL=""; BLACKBOX_TARBALL=""
+NODE_BIN=""; VMAGENT_BIN=""; BLACKBOX_BIN=""
+DRY=0; UNINSTALL=0; ROLE_CLI=""
 
-usage() { sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --tarball) TARBALL="${2:?--tarball нужен путь}"; shift 2;;
-    --bin)     BIN="${2:?--bin нужен путь}"; shift 2;;
-    --dry-run) DRY=1; shift;;
-    --uninstall) UNINSTALL=1; shift;;
-    -h|--help) usage;;
+    --role)            ROLE_CLI="${2:?--role: monitoring-host | server | llm-server | k8s-cluster}"; shift 2;;
+    --node-tarball)    NODE_TARBALL="${2:?нужен путь к архиву}"; shift 2;;
+    --vmagent-tarball) VMAGENT_TARBALL="${2:?нужен путь к архиву}"; shift 2;;
+    --node-bin)        NODE_BIN="${2:?нужен путь к бинарнику}"; shift 2;;
+    --vmagent-bin)     VMAGENT_BIN="${2:?нужен путь к бинарнику}"; shift 2;;
+    --blackbox-tarball) BLACKBOX_TARBALL="${2:?нужен путь к архиву}"; shift 2;;
+    --blackbox-bin)   BLACKBOX_BIN="${2:?нужен путь к бинарнику}"; shift 2;;
+    --dry-run)         DRY=1; shift;;
+    --uninstall)       UNINSTALL=1; shift;;
+    -h|--help)         usage;;
     *) echo "непонятный аргумент: $1 (--help)" >&2; exit 2;;
   esac
 done
@@ -39,143 +47,192 @@ do_() { if [ "$DRY" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else eval "$@"; 
 # --- значения хоста ---
 if [ -f "$ROOT/deploy/host.env" ]; then . "$ROOT/deploy/host.env"; fi
 if [ -f "$ROOT/deploy/host.env.local" ]; then . "$ROOT/deploy/host.env.local"; fi
-: "${HOSTVIEW_GATEWAY:?HOSTVIEW_GATEWAY не задан (deploy/host.env)}"
-: "${NODE_EXPORTER_LISTEN:?NODE_EXPORTER_LISTEN не задан (deploy/host.env)}"
+# --role сильнее host.env, но host.env прочитан позже аргументов — поэтому раздельно.
+if [ -n "$ROLE_CLI" ]; then ROLE="$ROLE_CLI"; fi
+: "${ROLE:=monitoring-host}"
+: "${NODE_EXPORTER_LISTEN:=127.0.0.1:9100}"
 : "${NODE_EXPORTER_BIN_DIR:=$HOME/.local/bin}"
 : "${NODE_EXPORTER_MEMORY_LIMIT:=64M}"
 : "${NODE_EXPORTER_COLLECTORS:=cpu meminfo loadavg stat filesystem diskstats uptime time pressure}"
+: "${VMAGENT_BIN_DIR:=$HOME/.local/bin}"
+: "${VMAGENT_STATE_DIR:=$HOME/.local/state/vmagent}"
+: "${VMAGENT_MEMORY_LIMIT:=128M}"
+: "${VMAGENT_BUFFER_KB:=2097152}"
+: "${VMAGENT_SCRAPE_INTERVAL:=30s}"
+: "${VM_WRITE_URL:=http://127.0.0.1:8428/api/v1/write}"
+: "${MONITOR_SUBNET:=10.250.200.0/24}"
+: "${VM_WRITE_PORT:=8428}"
+: "${BLACKBOX_LISTEN:=127.0.0.1:9115}"
+: "${BLACKBOX_MEMORY_LIMIT:=64M}"
+HOST_LABEL="${HOST_LABEL:-$(hostname -s 2>/dev/null || echo host)}"
 
 COLLECTOR_ARGS=""
 for c in $NODE_EXPORTER_COLLECTORS; do COLLECTOR_ARGS="$COLLECTOR_ARGS --collector.$c"; done
 
 if [ "$UNINSTALL" = 1 ]; then
-  say "останавлиаем и убираем юнит (бинарник в $NODE_EXPORTER_BIN_DIR остаётся, удаляйте сами)"
-  systemctl --user disable --now node-exporter.service 2>/dev/null || true
-  do_ rm -f "$UNIT"
+  say "останавливаем юниты роли '$ROLE' (бинарники и буфер в \$HOME остаются — удаляйте сами)"
+  for u in vmagent node-exporter blackbox-exporter; do
+    systemctl --user disable --now "$u.service" 2>/dev/null || true
+    do_ rm -f "$UNIT_DIR/$u.service"
+  done
   if [ "$DRY" = 0 ]; then systemctl --user daemon-reload; fi
-  say "готово. nft-таблицу, если применяли, снимает человек: nft delete table inet hostview"
+  say "готово. nft-таблицу на сервере мониторинга снимает человек: nft delete table inet ingress_guard"
   exit 0
 fi
 
-# --- бинарник ---
-if [ -n "$TARBALL" ]; then
-  [ -f "$TARBALL" ] || { echo "нет файла: $TARBALL" >&2; exit 1; }
-  TMP="$(mktemp -d)"
-  tar -xzf "$TARBALL" -C "$TMP"
-  SRC="$(find "$TMP" -maxdepth 2 -type f -name node_exporter | head -1)"
-  [ -n "$SRC" ] || { echo "в архиве нет node_exporter" >&2; rm -rf "$TMP"; exit 1; }
-  do_ mkdir -p "$NODE_EXPORTER_BIN_DIR"
-  do_ cp "$SRC" "$NODE_EXPORTER_BIN_DIR/node_exporter"
-  do_ chmod 755 "$NODE_EXPORTER_BIN_DIR/node_exporter"
-  rm -rf "$TMP"
-  BIN="$NODE_EXPORTER_BIN_DIR/node_exporter"
-fi
-[ -n "$BIN" ] || BIN="$NODE_EXPORTER_BIN_DIR/node_exporter"
+# --- роль → конфиг скрейпа ---
+NEED_BLACKBOX=0
+case "$ROLE" in
+  monitoring-host|server) SCRAPE_TEMPLATE="$ROOT/deploy/vmagent/scrape.host.yml";;
+  llm-server)             SCRAPE_TEMPLATE="$ROOT/deploy/vmagent/scrape.llm.yml"; NEED_BLACKBOX=1;;
+  k8s-cluster)
+    echo "роль k8s-cluster ставится не этим скриптом: там DaemonSet'ы кластера (манифесты ещё не написаны)." >&2
+    exit 2;;
+  *) echo "неизвестная роль: $ROLE" >&2; exit 2;;
+esac
 
-if [ "$DRY" = 0 ]; then
-  [ -x "$BIN" ] || { echo "бинарник не найден/не исполняемый: $BIN (нужен --tarball или --bin)" >&2; exit 1; }
-  VER="$("$BIN" --version 2>&1 | head -1)"
-  # node_exporter публикуется под несколько архитектур, версия сама сообщает goarch — сверяем
-  # с хостом, чтобы не поставить amd64-бинарник на arm64 (и наоборот).
-  GOARCH="$(printf '%s' "$VER" | sed -n 's/.*goarch: \([a-z0-9_]*\).*/\1/p')"
-  HOSTARCH="$(uname -m)"
-  case "$HOSTARCH" in
-    aarch64) HOSTARCH=arm64;;
-    x86_64)  HOSTARCH=amd64;;
-    armv7l|armv6l) HOSTARCH=arm;;
-    i386|i686) HOSTARCH=386;;
+# --- бинарники ---
+check_bin() {  # check_bin ПУТЬ — версия и goarch против uname -m
+  local bin="$1" ver goarch hostarch
+  if [ ! -x "$bin" ]; then echo "нет исполняемого бинарника: $bin (нужен --*-tarball или --*-bin)" >&2; exit 1; fi
+  ver="$("$bin" --version 2>&1 | head -1)"
+  goarch="$(printf '%s' "$ver" | sed -n 's/.*goarch: \([a-z0-9_]*\).*/\1/p')"
+  hostarch="$(uname -m)"
+  case "$hostarch" in
+    aarch64) hostarch=arm64;; x86_64) hostarch=amd64;;
+    armv7l|armv6l) hostarch=arm;; i386|i686) hostarch=386;;
   esac
-  if [ -n "$GOARCH" ] && [ "$GOARCH" != "$HOSTARCH" ]; then
-    case "$HOSTARCH" in
+  if [ -n "$goarch" ] && [ "$goarch" != "$hostarch" ]; then
+    case "$hostarch" in
       arm64|amd64|arm|386)
-        echo "архитектура бинарника ($GOARCH) не совпадает с хостом ($HOSTARCH) — ставьте правильный сборочный архив" >&2
+        echo "архитектура бинарника ($goarch) не совпадает с хостом ($hostarch) — возьмите правильную сборку" >&2
         exit 1;;
-      *)
-        # Неизвестное соответствие uname -m → goarch (riscv64, mips…). Не блокируем:
-        # решение об архитектуре принимает человек, мы только предупреждаем.
-        say "ВНИМАНИЕ: не смогли сверить архитектуру (uname -m=$HOSTARCH, бинарник goarch=$GOARCH) — проверьте вручную.";;
+      *) say "ВНИМАНИЕ: не смогли сверить архитектуру (uname -m=$hostarch, goarch=$goarch) — проверьте вручную.";;
     esac
   fi
-  say "бинарник: $BIN"
-  say "версия:   $VER"
+  say "  $bin"
+  say "    $(printf '%s' "$ver" | cut -c1-100)"
+}
+
+unpack() {  # unpack АРХИВ КАТАЛОГ ШАБЛОН_ИМЕНИ — распаковать и вернуть путь к бинарнику
+  local tarball="$1" destdir="$2" pattern="$3" tmp src name
+  if [ ! -f "$tarball" ]; then echo "нет архива: $tarball" >&2; exit 1; fi
+  tmp="$(mktemp -d)"
+  tar -xzf "$tarball" -C "$tmp"
+  src="$(find "$tmp" -maxdepth 2 -type f -name "$pattern" | head -1)"
+  if [ -z "$src" ]; then echo "в архиве нет файла '$pattern'" >&2; rm -rf "$tmp"; exit 1; fi
+  name="$(basename "$src")"
+  if [ "$DRY" = 0 ]; then
+    mkdir -p "$destdir"
+    cp "$src" "$destdir/$name"
+    chmod 755 "$destdir/$name"
+  fi
+  rm -rf "$tmp"
+  printf '%s/%s' "$destdir" "$name"
+}
+
+say "роль: $ROLE (скрейп: $(basename "$SCRAPE_TEMPLATE"))"
+say "хост в метриках: host=$HOST_LABEL"
+say "отправка: $VM_WRITE_URL"
+say ""
+say "бинарники:"
+
+if [ -n "$NODE_TARBALL" ]; then NODE_BIN="$(unpack "$NODE_TARBALL" "$NODE_EXPORTER_BIN_DIR" node_exporter)"; fi
+if [ -z "$NODE_BIN" ]; then NODE_BIN="$NODE_EXPORTER_BIN_DIR/node_exporter"; fi
+if [ "$DRY" = 0 ]; then check_bin "$NODE_BIN"; fi
+
+if [ -n "$VMAGENT_TARBALL" ]; then VMAGENT_BIN="$(unpack "$VMAGENT_TARBALL" "$VMAGENT_BIN_DIR" 'vmagent*')"; fi
+if [ -z "$VMAGENT_BIN" ]; then
+  # в релизных архивах VictoriaMetrics бинарник называется vmagent-prod
+  if [ -x "$VMAGENT_BIN_DIR/vmagent-prod" ]; then VMAGENT_BIN="$VMAGENT_BIN_DIR/vmagent-prod"; else VMAGENT_BIN="$VMAGENT_BIN_DIR/vmagent"; fi
+fi
+if [ "$DRY" = 0 ]; then check_bin "$VMAGENT_BIN"; fi
+
+if [ "$NEED_BLACKBOX" = 1 ]; then
+  if [ -n "$BLACKBOX_TARBALL" ]; then BLACKBOX_BIN="$(unpack "$BLACKBOX_TARBALL" "$NODE_EXPORTER_BIN_DIR" blackbox_exporter)"; fi
+  if [ -z "$BLACKBOX_BIN" ]; then BLACKBOX_BIN="$NODE_EXPORTER_BIN_DIR/blackbox_exporter"; fi
+  if [ "$DRY" = 0 ]; then check_bin "$BLACKBOX_BIN"; fi
 fi
 
-# --- рендер юнита ---
+# --- рендер ---
 render() {
-  sed -e "s|@NODE_EXPORTER_BIN@|$BIN|g" \
+  sed -e "s|@NODE_EXPORTER_BIN@|$NODE_BIN|g" \
       -e "s|@NODE_EXPORTER_LISTEN@|$NODE_EXPORTER_LISTEN|g" \
       -e "s|@NODE_EXPORTER_COLLECTOR_ARGS@|$COLLECTOR_ARGS|g" \
       -e "s|@NODE_EXPORTER_MEMORY_LIMIT@|$NODE_EXPORTER_MEMORY_LIMIT|g" \
-      -e "s|@HOSTVIEW_GATEWAY@|$HOSTVIEW_GATEWAY|g" \
+      -e "s|@VMAGENT_BIN@|$VMAGENT_BIN|g" \
+      -e "s|@VMAGENT_CONFIG@|$CONF_DIR/scrape.yml|g" \
+      -e "s|@VMAGENT_STATE_DIR@|$VMAGENT_STATE_DIR|g" \
+      -e "s|@VMAGENT_MEMORY_LIMIT@|$VMAGENT_MEMORY_LIMIT|g" \
+      -e "s|@VMAGENT_BUFFER_KB@|$VMAGENT_BUFFER_KB|g" \
+      -e "s|@VMAGENT_SCRAPE_INTERVAL@|$VMAGENT_SCRAPE_INTERVAL|g" \
+      -e "s|@VM_WRITE_URL@|$VM_WRITE_URL|g" \
+      -e "s|@HOST_LABEL@|$HOST_LABEL|g" \
+      -e "s|@ROLE@|$ROLE|g" \
+      -e "s|@LLM_APP_TARGET@|${LLM_APP_TARGET:-127.0.0.1:8080}|g" \
+      -e "s|@LLM_HEALTH_URL@|${LLM_HEALTH_URL:-http://127.0.0.1:8080/health}|g" \
+      -e "s|@BLACKBOX_LISTEN@|${BLACKBOX_LISTEN:-127.0.0.1:9115}|g" \
+      -e "s|@BLACKBOX_BIN@|${BLACKBOX_BIN:-нет-бинарника}|g" \
+      -e "s|@BLACKBOX_CONFIG@|$CONF_DIR/blackbox.yml|g" \
+      -e "s|@BLACKBOX_MEMORY_LIMIT@|${BLACKBOX_MEMORY_LIMIT:-64M}|g" \
       "$1"
 }
 
-UNIT_CONTENT="$(render "$ROOT/deploy/systemd/node-exporter.service")"
-if printf '%s' "$UNIT_CONTENT" | grep -q '@[A-Z_]*@'; then
-  echo "в юните остались неподставленные плейсхолдеры — правьте deploy/host.env, а не шаблон" >&2
-  printf '%s\n' "$UNIT_CONTENT" | grep '@[A-Z_]*@' | sed 's/^/  /' >&2
-  exit 1
-fi
+NODE_UNIT="$(render "$ROOT/deploy/systemd/node-exporter.service")"
+VM_UNIT="$(render "$ROOT/deploy/systemd/vmagent.service")"
+SCRAPE_CFG="$(render "$SCRAPE_TEMPLATE")"
+BB_UNIT=""
+if [ "$NEED_BLACKBOX" = 1 ]; then BB_UNIT="$(render "$ROOT/deploy/systemd/blackbox-exporter.service")"; fi
+for chunk in "$NODE_UNIT" "$VM_UNIT" "$SCRAPE_CFG" "$BB_UNIT"; do
+  if printf '%s' "$chunk" | grep -q '@[A-Z_]*@'; then
+    echo "остались неподставленные плейсхолдеры — правьте deploy/host.env, а не шаблон:" >&2
+    printf '%s\n' "$chunk" | grep '@[A-Z_]*@' | sed 's/^/  /' >&2
+    exit 1
+  fi
+done
 
 say ""
-say "юнит будет такой:"
-printf '%s\n' "$UNIT_CONTENT" | sed 's/^/  | /'
+say "vmagent.service:"
+printf '%s\n' "$VM_UNIT" | sed 's/^/  | /'
+say ""
+say "scrape.yml — конфиг скрейпа vmagent:"
+printf '%s\n' "$SCRAPE_CFG" | sed 's/^/  | /'
 
 if [ "$DRY" = 1 ]; then
   say ""
   say "[dry-run] ничего не записано"
 else
-  mkdir -p "$UNIT_DIR"
-  printf '%s\n' "$UNIT_CONTENT" > "$UNIT"
+  mkdir -p "$UNIT_DIR" "$CONF_DIR" "$VMAGENT_STATE_DIR"
+  printf '%s\n' "$NODE_UNIT" > "$UNIT_DIR/node-exporter.service"
+  printf '%s\n' "$VM_UNIT"   > "$UNIT_DIR/vmagent.service"
+  printf '%s\n' "$SCRAPE_CFG" > "$CONF_DIR/scrape.yml"
   systemctl --user daemon-reload
   systemctl --user enable --now node-exporter.service
+  systemctl --user enable --now vmagent.service
+  if [ "$NEED_BLACKBOX" = 1 ]; then
+    printf '%s\n' "$BB_UNIT" > "$UNIT_DIR/blackbox-exporter.service"
+    cp "$ROOT/deploy/blackbox/blackbox.yml" "$CONF_DIR/blackbox.yml"
+    systemctl --user enable --now blackbox-exporter.service
+  fi
   say ""
-  say "юнит включён: systemctl --user status node-exporter"
+  say "юниты включены: systemctl --user status node-exporter vmagent$( [ "$NEED_BLACKBOX" = 1 ] && echo ' blackbox-exporter')"
 fi
 
-# --- firewall: рендерим allowlist целей, применяет человек ---
-if [ "$DRY" = 0 ]; then mkdir -p "$BUILD"; fi
-
-# Список целей для allowlist. Пустой = наружу не проходит ничего (безопасно по умолчанию).
-TARGETS_FILE="$ROOT/deploy/targets.local.txt"
-TARGET_ELEMENTS=""
-TARGET_COUNT=0
-if [ -f "$TARGETS_FILE" ]; then
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%%#*}"; line="$(printf '%s' "$line" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
-    if [ -z "$line" ]; then continue; fi
-    ip="${line%% *}"; port="${line##* }"
-    if ! printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || ! printf '%s' "$port" | grep -Eq '^[0-9]+$'; then
-      echo "targets.local.txt: не понимаю строку '$line' — формат '<ipv4> <порт>'" >&2
-      exit 1
-    fi
-    TARGET_ELEMENTS="$TARGET_ELEMENTS $ip . $port,"
-    TARGET_COUNT=$((TARGET_COUNT+1))
-  done < "$TARGETS_FILE"
-  TARGET_ELEMENTS="${TARGET_ELEMENTS%,}"
-else
-  say "нет deploy/targets.local.txt — allowlist пуст: VM не достанет ни одной цели вне сервера стенда."
-  say "Пример формата: deploy/targets.txt"
-fi
-# nft не принимает пустой set — оставляем недостижимую заглушку, правило от этого не мягче.
-[ -n "$TARGET_ELEMENTS" ] || TARGET_ELEMENTS="0.0.0.0 . 1"
-
-render_nft() {
-  sed -e "s|@HOSTVIEW_SUBNET@|$HOSTVIEW_SUBNET|g" -e "s|@HOSTVIEW_TARGETS@|$TARGET_ELEMENTS|g" "$1"
-}
-if [ "$DRY" = 0 ]; then
-  render_nft "$ROOT/deploy/nftables/hostview.nft" > "$BUILD/hostview.nft"
-fi
+# --- входящая граница стенда: рендерим, применяет человек ---
+render_guard() { sed -e "s|@MONITOR_SUBNET@|$MONITOR_SUBNET|g" -e "s|@VM_WRITE_PORT@|$VM_WRITE_PORT|g" "$1"; }
 say ""
 if [ "$DRY" = 1 ]; then
   say "nft-правило было бы таким:"
-  render_nft "$ROOT/deploy/nftables/hostview.nft" | sed 's/^/  | /'
+  render_guard "$ROOT/deploy/nftables/ingress-guard.nft" | sed 's/^/  | /'
   say ""
 fi
-say "ИЗОЛЯЦИЯ. Транспорт pull: у VM появляется маршрут в LAN. Держит его на месте allowlist —"
-say "разрешены только целей: $TARGET_COUNT, остальное наружу (и интернет в том числе) — drop."
-say "Правило — root, применяет человек:"
-say "    sudo nft -f $BUILD/hostview.nft"
+if [ "$DRY" = 0 ]; then
+  mkdir -p "$BUILD"
+  render_guard "$ROOT/deploy/nftables/ingress-guard.nft" > "$BUILD/ingress-guard.nft"
+fi
+say "ВХОДЯЩАЯ ГРАНИЦА (нужна только там, где стоит VM): писать в VM разрешено подсети"
+say "$MONITOR_SUBNET, остальным — отказ. Это root, применяет человек:"
+say "    sudo nft -f $BUILD/ingress-guard.nft"
 say ""
-say "Дальше: правка основного репозитория (сеть hostview + второй Network у VM + job 'host')"
-say "и проверка: bash scripts/check.sh"
+say "Дальше: PublishPort у VM в основном репозитории ($VM_WRITE_ADDR:$VM_WRITE_PORT) и проверка:"
+say "bash scripts/check.sh --role $ROLE"

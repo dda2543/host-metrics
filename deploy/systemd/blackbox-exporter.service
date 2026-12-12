@@ -1,0 +1,26 @@
+[Unit]
+Description=host-metrics: blackbox_exporter — пробы эндпоинтов локального сервиса
+Documentation=https://github.com/prometheus/blackbox_exporter
+# Ставится только для роли llm-server: node_exporter HTTP не пробует, за /health отвечаем здесь.
+# Флаги (--config.file, --web.listen-address) сверялись с v0.30.0 в основном стенде; на другой
+# версии проверьте `blackbox_exporter --help` и `--config.check` перед включением юнита.
+
+[Service]
+Type=simple
+
+ExecStart=@BLACKBOX_BIN@ \
+  --config.file=@BLACKBOX_CONFIG@ \
+  --web.listen-address=@BLACKBOX_LISTEN@ \
+  --log.level=info
+
+Restart=always
+RestartSec=5s
+
+MemoryMax=@BLACKBOX_MEMORY_LIMIT@
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

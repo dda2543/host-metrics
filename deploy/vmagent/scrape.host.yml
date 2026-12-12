@@ -1,0 +1,20 @@
+# Конфиг скрейпа vmagent для ролей monitoring-host и server.
+#
+# Всё локальное и по loopback: vmagent скрейпит экспортёры своей машины и отправляет в VM.
+# Метки host и role — то, по чему потом различать машины в Grafana; задаёт их install.sh.
+
+global:
+  scrape_interval: @VMAGENT_SCRAPE_INTERVAL@
+  external_labels:
+    host: "@HOST_LABEL@"
+    role: "@ROLE@"
+
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - targets: ["@NODE_EXPORTER_LISTEN@"]
+
+  # Сам vmagent: по нему видно, жив ли отправщик и не переполнен ли буфер.
+  - job_name: vmagent
+    static_configs:
+      - targets: ["127.0.0.1:8429"]

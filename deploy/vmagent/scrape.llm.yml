@@ -1,0 +1,60 @@
+# Конфиг скрейпа vmagent для роли llm-server: железо + метрики сервиса + пробы эндпоинтов.
+#
+# node_exporter не умеет ходить по HTTP — за /health и за «отвечает ли /metrics» отвечает
+# blackbox_exporter (модули в deploy/blackbox/blackbox.yml), а vmagent забирает результат
+# у него. Все три источника локальные, наружу ничего не торчит.
+
+global:
+  scrape_interval: @VMAGENT_SCRAPE_INTERVAL@
+  external_labels:
+    host: "@HOST_LABEL@"
+    role: "@ROLE@"
+
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - targets: ["@NODE_EXPORTER_LISTEN@"]
+
+  - job_name: vmagent
+    static_configs:
+      - targets: ["127.0.0.1:8429"]
+
+  # Метрики самого LLM-сервиса.
+  - job_name: llm_app
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["@LLM_APP_TARGET@"]
+
+  # Живость и время ответа эндпоинтов: blackbox пробирует, vmagent скрейпает blackbox.
+  # target уходит в __param_target, а скрейпят всегда самого blackbox.
+  - job_name: llm_probe_http
+    metrics_path: /probe
+    params:
+      module: ["http_2xx"]
+    static_configs:
+      - targets:
+          - "@LLM_HEALTH_URL@"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"
+
+  # Порт сервиса открывается вообще? Отдельный пробор: он отличает «сервис лежит» от
+  # «сервис отвечает 500» — по одним HTTP-пробам эти два случая не различимы.
+  - job_name: llm_probe_tcp
+    metrics_path: /probe
+    params:
+      module: ["tcp_connect"]
+    static_configs:
+      - targets:
+          - "@LLM_APP_TARGET@"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "@BLACKBOX_LISTEN@"

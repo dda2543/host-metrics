@@ -1,0 +1,24 @@
+# Конфиг blackbox_exporter для роли llm-server: чем пробовать эндпоинты сервиса.
+#
+# Blackbox ничего не выбирает сам — он пробирует ровно то, что ему передают параметром
+# (список целей задаёт vmagent в deploy/vmagent/scrape.llm.yml).
+#
+# Конфиг читается strict-YAML: опечатка в имени ключа фатальна и даёт краш-цикл (в стенде
+# это уже проходили на not_matches вместо not_matches). Перед стартом проверяйте
+# `blackbox_exporter --config.check` — имя флага тоже сверяйте по --help своей сборки.
+
+modules:
+  http_2xx:
+    prober: http
+    timeout: 5s
+    http:
+      valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
+      follow_redirects: true
+      preferred_ip_protocol: ip4
+      # valid_status_codes пустой = считаются успешными 2xx и 3xx.
+
+  tcp_connect:
+    prober: tcp
+    timeout: 5s
+    tcp:
+      preferred_ip_protocol: ip4

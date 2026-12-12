@@ -1,0 +1,29 @@
+# ingress-guard.nft — кто имеет право писать в стенд.
+#
+# Транспорт push: vmagent с машин приходит на /api/v1/write самой VictoriaMetrics. Значит на
+# сервере мониторинга появляется входящий порт, и держать его должен не «доверенный VLAN
+# на словах», а правило: записывать разрешено подсети мониторингового VLAN, остальным — отказ.
+#
+# Ставится на сервере мониторинга, это root. install.sh рендерит файл и печатает команду.
+# Снять:  nft delete table inet ingress_guard
+#
+# Приём логов (VictoriaLogs) — это тоже входящий порт; когда логи пойдут, его адрес и порт
+# добавляются в то же правило отдельной строкой, а не «открываем всё».
+
+table inet ingress_guard {
+    chain input_guard {
+        type filter hook input priority filter + 10; policy accept;
+
+        # локальные соединения стенда (Grafana ↔ VM по loopback) не трогаем
+        iifname "lo" accept
+
+        # ответы на уже разрешённые соединения
+        ct state established,related accept
+
+        # писать в VM — только из мониторингового VLAN
+        ip saddr @MONITOR_SUBNET@ tcp dport @VM_WRITE_PORT@ accept
+
+        # и никому больше: порт не должен быть виден остальной сети
+        tcp dport @VM_WRITE_PORT@ drop
+    }
+}

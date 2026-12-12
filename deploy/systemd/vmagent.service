@@ -1,0 +1,30 @@
+[Unit]
+Description=host-metrics: vmagent — сбор локальных метрик и отправка в VictoriaMetrics
+Documentation=https://docs.victoriametrics.com/vmagent/
+
+[Service]
+Type=simple
+
+ExecStart=@VMAGENT_BIN@ \
+  -promscrape.config=@VMAGENT_CONFIG@ \
+  -promscrape.configCheckInterval=60s \
+  -httpListenAddr=127.0.0.1:8429 \
+  -remoteWrite.url=@VM_WRITE_URL@ \
+  -remoteWrite.tmpDataPath=@VMAGENT_STATE_DIR@/buffer \
+  -remoteWrite.maxDiskUsageKBytes=@VMAGENT_BUFFER_KB@
+
+Restart=always
+RestartSec=5s
+
+# --- права ---
+# ProtectSystem=strict делает ФС только для чтения; писать vmagentу некуда, кроме буфера,
+# поэтому ReadWritePaths — единственная разметка на запись. ProtectHome здесь не ставим:
+# каталог состояния лежит внутри $HOME, и read-only bind на /home перекроет буфер.
+MemoryMax=@VMAGENT_MEMORY_LIMIT@
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=@VMAGENT_STATE_DIR@
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
