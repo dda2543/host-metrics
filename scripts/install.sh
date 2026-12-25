@@ -166,26 +166,52 @@ dry_bin() {  # dry_bin ЧТО ПУТЬ АРХИВ STEM — наличие бин
   fi
 }
 
-help_text() {  # help_text БИНАРНИК — вывод справки в той форме, которую сборка понимает
+help_text() {  # help_text БИНАРНИК — вывод справки во всех формах, которые сборка понимает
   # Стек аргументов у наших бинарников разный: node_exporter на kingpin, vmagent на Go-flag,
   # и форму «--help» они понимают по-разному. На хосте 2026-12-25 vmagent v1.159.0 на `--help`
-  # выдал текст, в котором не нашлось ни одного из семи известных флагов юнита, — проверка
-  # объявила их неизвестными. Поэтому перебираем --help, -help и -h и берём тот вывод,
-  # который похож на список флагов: не меньше пяти строк, начинающихся с дефиса.
-  # Порог нужен ровно затем, чтобы текст ошибки («flag provided but not defined») не сошёл
-  # за справочник: сверять имена по пустоте — значит врать в обе стороны сразу.
-  local bin="$1" form out
+  # выдал текст, в котором не нашлось ни одного из семи флагов юнита, а на `-help` — полный
+  # список; проверка, которая берёт ПЕРВУЮ подошедшую форму, объявила все семь неизвестными.
+  # Поэтому здесь объединение всех форм, а не первая: форма, выдающая текст без флагов юнита,
+  # не должна решать за проверку, иначе «не знает» относится к выдуманному списку.
+  # Форма считается годной, если в её выводе не меньше пяти строк начинаются с дефиса. Порог
+  # нужен ровно затем, чтобы текст ошибки («flag provided but not defined») не сошёл за
+  # справочник: сверять имена по пустоте — значит врать в обе стороны сразу.
+  local bin="$1" form out merged=""
   for form in --help -help -h; do
     out="$("$bin" "$form" 2>&1 || true)"
     # Строка флага: `-httpListenAddr`, `--web.listen-address` или форма kingpin
     # `--[no-]collector.cpu`. Строки ошибки («flag provided but not defined») под шаблон не
     # попадают — на них и держится порог.
     if [ "$(printf '%s\n' "$out" | grep -cE '^[[:space:]]*--?[a-z[]')" -ge 5 ]; then
-      printf '%s' "$out"
-      return 0
+      merged="$merged$out
+"
     fi
   done
-  return 1
+  [ -n "$merged" ] || return 1
+  printf '%s' "$merged"
+}
+
+help_flag_names() {  # help_flag_names БИНАРНИК — имена флагов этой сборки, по одному на строку
+  # Имена вырезаются только из строк, которые НАЧИНАЮТСЯ с дефиса (формат Go-справки и
+  # kingpin). Это не придирка к красоте: в строке «flag provided but not defined:
+  # -remoteWrite.url» имя флага есть, а самого флага нет, и по такой строке проверка
+  # сказала бы «знает». Возвращаем без дефисов — дальше имена сравниваются целиком, потому
+  # что поиск по подстроке «-promscrape.config» нашёлся бы и в «-promscrape.configCheckInterval».
+  help_text "$1" \
+    | grep -oE '^[[:space:]]*--?[a-zA-Z0-9._-]+' \
+    | sed -E 's/^[[:space:]]*--?//' | sort -u
+}
+
+help_form_probe() {  # help_form_probe БИНАРНИК — сколько строк со флагами даёт каждая форма справки
+  # Печатается только при несверке. Если сборка отвечает на одну из форм не списком флагов,
+  # по этим числам видно, какая именно форма врёт и есть ли где-то полный список, —
+  # по одному слову «не знает» этого не восстановить, а гадать по хосту дорого.
+  local bin="$1" form out n
+  for form in --help -help -h; do
+    out="$("$bin" "$form" 2>&1 || true)"
+    n="$(printf '%s\n' "$out" | grep -cE '^[[:space:]]*--?[a-z[]')"
+    printf '    справка «%s»: %s строк со флагами\n' "$form" "$n" >&2
+  done
 }
 
 verify_collectors() {  # verify_collectors БИНАРНИК — имена коллекторов против --help этой сборки
@@ -221,23 +247,27 @@ verify_collectors() {  # verify_collectors БИНАРНИК — имена ко�
 VMAGENT_FLAGS="promscrape.config promscrape.configCheckInterval httpListenAddr \
 remoteWrite.url remoteWrite.tmpDataPath remoteWrite.maxDiskUsageKBytes memory.allowedBytes"
 
-verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена флагов против --help этой сборки
-  local bin="$1" help unknown="" f
-  if ! help="$(help_text "$bin")"; then
+verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена флагов против справки этой сборки
+  local bin="$1" names unknown="" f n
+  names="$(help_flag_names "$bin")"
+  if [ -z "$names" ]; then
     say "ВНИМАНИЕ: $bin не выдал список флагов ни на --help, ни на -help, ни на -h —"
     say "    флаги vmagent не сверены; ошибка всплывёт на старте юнита"
     return 0
   fi
+  n="$(printf '%s\n' "$names" | grep -c .)"
   for f in $VMAGENT_FLAGS; do
-    printf '%s' "$help" | grep -qF -- "-$f" || unknown="$unknown $f"
+    printf '%s\n' "$names" | grep -qxF -- "$f" || unknown="$unknown $f"
   done
   if [ -n "$unknown" ]; then
     echo "эта сборка vmagent не знает флагов:$unknown" >&2
+    echo "  в справке $n имён; по формам справки:" >&2
+    help_form_probe "$bin"
     echo "  список флагов этой версии: $bin -help 2>&1 | grep -oE '^[[:space:]]*-[a-zA-Z0-9._-]+' | sort -u" >&2
     echo "  правьте ExecStart в deploy/systemd/vmagent.service под свою сборку" >&2
     exit 1
   fi
-  say "    флаги vmagent сверены с --help"
+  say "    флаги vmagent сверены по справке сборки ($n имён)"
 }
 
 unpack() {  # unpack АРХИВ КАТАЛОГ ШАБЛОН_ИМЕНИ — распаковать и вернуть путь к бинарнику
