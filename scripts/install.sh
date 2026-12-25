@@ -53,7 +53,10 @@ if [ -n "$ROLE_CLI" ]; then ROLE="$ROLE_CLI"; fi
 : "${NODE_EXPORTER_LISTEN:=127.0.0.1:9100}"
 : "${NODE_EXPORTER_BIN_DIR:=$HOME/.local/bin}"
 : "${NODE_EXPORTER_MEMORY_LIMIT:=64M}"
-: "${NODE_EXPORTER_COLLECTORS:=cpu meminfo loadavg stat filesystem diskstats uptime time pressure}"
+# Дефолт обязан совпадать с deploy/host.env: без host.env юнит собирается отсюда, и
+# расхождение двух списков выглядело бы как «метрик нет» без внятной причины.
+# Обоснование состава и почему здесь нет `uptime` — комментарии в deploy/host.env.
+: "${NODE_EXPORTER_COLLECTORS:=cpu cpufreq diskstats dmi entropy filefd filesystem hwmon loadavg meminfo netclass netdev os pressure stat thermal_zone time uname vmstat}"
 : "${VMAGENT_BIN_DIR:=$HOME/.local/bin}"
 : "${VMAGENT_STATE_DIR:=$HOME/.local/state/vmagent}"
 : "${VMAGENT_MEMORY_LIMIT:=128M}"
@@ -114,6 +117,33 @@ check_bin() {  # check_bin ПУТЬ — версия и goarch против unam
   say "    $(printf '%s' "$ver" | cut -c1-100)"
 }
 
+verify_collectors() {  # verify_collectors БИНАРНИК — имена коллекторов против --help этой сборки
+  # Смысл: юнит собирается как `--collector.disable-defaults --collector.<имя> …`, и
+  # node_exporter на неизвестном флаге не стартует вообще — опечатка в host.env выглядит
+  # как краш-цикл юнита, а не как «одной метрики нет». Список коллекторов конкретной
+  # сборки офлайн не увидеть (бинарник приносит человек), поэтому спрашиваем бинарник.
+  #
+  # Ищем без ведущих дефисов: kingpin печатает флаги коллекторов в форме
+  # `--[no-]collector.cpu`, и поиск по «--collector.cpu» не нашёл бы ни одного имени.
+  # Граница слова нужна, чтобы `cpu` не находилось внутри `cpufreq`.
+  local bin="$1" help unknown="" c
+  help="$("$bin" --help 2>&1 || true)"
+  if [ -z "$help" ]; then
+    say "ВНИМАНИЕ: $bin --help не ответил — имена коллекторов не сверены, ошибка всплывёт на старте юнита"
+    return 0
+  fi
+  for c in $NODE_EXPORTER_COLLECTORS; do
+    printf '%s' "$help" | grep -qE "collector\.${c}([^a-z0-9_]|$)" || unknown="$unknown $c"
+  done
+  if [ -n "$unknown" ]; then
+    echo "эта сборка node_exporter не знает коллекторов:$unknown" >&2
+    echo "  список имён этой версии: $bin --help 2>&1 | grep -o 'collector\\.[a-z_]*' | sort -u" >&2
+    echo "  правьте NODE_EXPORTER_COLLECTORS в deploy/host.env, а не шаблон юнита" >&2
+    exit 1
+  fi
+  say "    коллекторы сверены с --help:$NODE_EXPORTER_COLLECTORS"
+}
+
 unpack() {  # unpack АРХИВ КАТАЛОГ ШАБЛОН_ИМЕНИ — распаковать и вернуть путь к бинарнику
   local tarball="$1" destdir="$2" pattern="$3" tmp src name
   if [ ! -f "$tarball" ]; then echo "нет архива: $tarball" >&2; exit 1; fi
@@ -139,7 +169,7 @@ say "бинарники:"
 
 if [ -n "$NODE_TARBALL" ]; then NODE_BIN="$(unpack "$NODE_TARBALL" "$NODE_EXPORTER_BIN_DIR" node_exporter)"; fi
 if [ -z "$NODE_BIN" ]; then NODE_BIN="$NODE_EXPORTER_BIN_DIR/node_exporter"; fi
-if [ "$DRY" = 0 ]; then check_bin "$NODE_BIN"; fi
+if [ "$DRY" = 0 ]; then check_bin "$NODE_BIN"; verify_collectors "$NODE_BIN"; fi
 
 if [ -n "$VMAGENT_TARBALL" ]; then VMAGENT_BIN="$(unpack "$VMAGENT_TARBALL" "$VMAGENT_BIN_DIR" 'vmagent*')"; fi
 if [ -z "$VMAGENT_BIN" ]; then
@@ -191,6 +221,9 @@ for chunk in "$NODE_UNIT" "$VM_UNIT" "$SCRAPE_CFG" "$BB_UNIT"; do
   fi
 done
 
+say ""
+say "node-exporter.service:"
+printf '%s\n' "$NODE_UNIT" | sed 's/^/  | /'
 say ""
 say "vmagent.service:"
 printf '%s\n' "$VM_UNIT" | sed 's/^/  | /'
