@@ -20,6 +20,8 @@ if [ "${1:-}" = "--check-transport" ]; then CHECK_TRANSPORT=1; fi
 : "${VMAGENT_STATE_DIR:=$HOME/.local/state/vmagent}"
 : "${VMAGENT_BUFFER_KB:=2097152}"
 : "${NODE_EXPORTER_LISTEN:=127.0.0.1:9100}"
+: "${NODE_EXPORTER_BIN_DIR:=$HOME/.local/bin}"
+: "${VMAGENT_BIN_DIR:=$HOME/.local/bin}"
 
 sec() { printf '\n===== %s =====\n' "$1"; }
 run() { printf '$ %s\n' "$*"; eval "$*" 2>&1 | sed 's/^/  /' || true; }
@@ -56,7 +58,24 @@ need "tar (распаковка бинарников)"        'command -v tar' "
 need "PSI в ядре (collector.pressure)"   '[ -d /proc/pressure ]' "старое ядро: уберите pressure из NODE_EXPORTER_COLLECTORS"
 if [ "$ROLE" = "monitoring-host" ]; then
   need "podman (там стоит стенд)"         'command -v podman' "стенд на нём и так не встанет"
-  need "nft (правило ingress-guard)"      'command -v nft' "без него порт записи открыт всей сети"
+  need "nft (граница порта приёма)"       'command -v nft' "нужна там, где порт приёма смотрит в сеть; на хосте стенда поток идёт по loopback и правило не применяется"
+fi
+
+sec "БИНАРНИКИ (их надо принести)"
+# Без них роль не встает, а из песочницы их не принести (реестры и github закрыты). Версию
+# подтверждает человек — скрипт только отвечает, лежат ли бинарники уже где надо.
+have_bins=0
+for cand in "$NODE_EXPORTER_BIN_DIR/node_exporter" "$VMAGENT_BIN_DIR"/vmagent*; do
+  case "$cand" in *'*'*) continue;; esac   # глоб не сработал — такого файла нет
+  if [ -x "$cand" ]; then have_bins=1; printf '  есть   %s\n' "$cand"; fi
+done
+if [ "$ROLE" = "llm-server" ] && [ -x "$NODE_EXPORTER_BIN_DIR/blackbox_exporter" ]; then
+  have_bins=1; printf '  есть   %s\n' "$NODE_EXPORTER_BIN_DIR/blackbox_exporter"
+fi
+if [ "$have_bins" = 0 ]; then
+  printf '  нет ни в %s, ни в %s — принести:\n' "$NODE_EXPORTER_BIN_DIR" "$VMAGENT_BIN_DIR"
+  printf '    bash scripts/60-fetch-binaries.sh --node-tag <т> --vm-tag <т>\n'
+  printf '  тег подтверждает человек: podman search --list-tags --limit 200 <репозиторий>\n'
 fi
 
 sec "МЕШАЕТ ЛИ ЧТО-ТО УЖЕ УСТАНОВЛЕННОЕ"
