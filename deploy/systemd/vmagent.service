@@ -11,11 +11,17 @@ ExecStart=@VMAGENT_BIN@ \
   -httpListenAddr=127.0.0.1:8429 \
   -remoteWrite.url=@VM_WRITE_URL@ \
   -remoteWrite.tmpDataPath=@VMAGENT_STATE_DIR@/buffer \
-  -remoteWrite.maxDiskUsageKBytes=@VMAGENT_BUFFER_KB@ \
+  -remoteWrite.maxDiskUsagePerURL=@VMAGENT_BUFFER_KB@ \
   -memory.allowedBytes=@VMAGENT_MEMORY_ALLOWED_BYTES@
 
 Restart=always
 RestartSec=5s
+
+# --- буфер ---
+# Потолок буфера задаётся флагом с LIMIT ПЕР-URL: общего флага (`…maxDiskUsageKBytes`) в
+# справке vmagent v1.159.0 нет (замер на хосте 2026-12-25, 252 имени), а с неизвестным флагом
+# vmagent не стартует вообще. У нас один remoteWrite.url, поэтому per-URL потолок = общему;
+# если URL станет два, суммарный потолок удвоится и VMAGENT_BUFFER_KB придётся поделить.
 
 # --- права ---
 # ProtectSystem=strict делает ФС только для чтения; писать vmagentу некуда, кроме буфера,

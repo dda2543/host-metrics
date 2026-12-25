@@ -174,11 +174,13 @@ help_text() {  # help_text БИНАРНИК — вывод справки во �
   # Берётся объединение годных форм, а не первая попавшаяся: форма, выдающая текст без флагов
   # юнита, не должна решать за проверку.
   #
-  # Честно про сборку, из-за которой всё это: vmagent v1.159.0 на хосте 2026-12-25 даёт на
-  # --help, -help и -h ОДИН И ТОТ ЖЕ список из 252 имён (замер с хоста), так что отказ «не
-  # знает все семь флагов» той сборки перебор форм не объясняет — он был ложным по другой
-  # причине и она ещё не найдена. Настоящее расхождение в том списке ровно одно:
-  # remoteWrite.maxDiskUsageKBytes.
+  # Про сборку, из-за которой всё это: vmagent v1.159.0 на хосте 2026-12-25 даёт на --help,
+  # -help и -h ОДИН И ТОТ ЖЕ список из 252 имён, и подстановка `"$bin" --help 2>&1` возвращает
+  # его целиком (замер с хоста: 79 201 байт, `-httpListenAddr` встречается 12 раз). При этом
+  # отказ «не знает все семь флагов» не воспроизводится ни на чём: та же проверка из dd37724
+  # на синтетической справке такого же объёма называет ровно одно расхождение —
+  # remoteWrite.maxDiskUsageKBytes, которого в этой сборке действительно нет (лимит буфера
+  # там называется maxDiskUsagePerURL). Откуда в том запуске взялись «все семь» — не найдено.
   local bin="$1" form out merged=""
   for form in --help -help -h; do
     out="$("$bin" "$form" 2>&1 || true)"
@@ -248,7 +250,7 @@ verify_collectors() {  # verify_collectors БИНАРНИК — имена ко�
 # на неизвестном флаге vmagent не стартует, и опечатка выглядела бы как краш-цикл юнита.
 # Имена метрик самоощущения vmagent этим не проверяются — только то, что он примет запуск.
 VMAGENT_FLAGS="promscrape.config promscrape.configCheckInterval httpListenAddr \
-remoteWrite.url remoteWrite.tmpDataPath remoteWrite.maxDiskUsageKBytes memory.allowedBytes"
+remoteWrite.url remoteWrite.tmpDataPath remoteWrite.maxDiskUsagePerURL memory.allowedBytes"
 
 verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена флагов против справки этой сборки
   local bin="$1" names unknown="" f n
