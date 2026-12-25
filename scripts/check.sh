@@ -89,7 +89,10 @@ for m in node_cpu_seconds_total node_load1 node_memory_MemTotal_bytes node_memor
          node_network_receive_bytes_total node_boot_time_seconds \
          node_pressure_io_stalled_seconds_total node_thermal_zone_temp \
          node_hwmon_temp_celsius node_hwmon_fan_rpm node_uname_info; do
-  if printf '%s\n' "$METRICS" | grep -q "^$m"; then printf '  есть   %s\n' "$m"; else printf '  нет    %s\n' "$m"; fi
+  # here-string, а не конвейер: /metrics весит больше буфера трубы (64 КБ), а `printf … |
+  # grep -q` на таком объёме ловит SIGPIPE на printf (141), и при `set -o pipefail` это
+  # читается как «метрики нет». Подробно — предупреждение у help_text в install.sh.
+  if grep -q "^$m" <<< "$METRICS"; then printf '  есть   %s\n' "$m"; else printf '  нет    %s\n' "$m"; fi
 done
 echo "  смонтированные ФС (в дашборде группировать по mountpoint, а не по именам устройств):"
 printf '%s\n' "$METRICS" | grep '^node_filesystem_avail_bytes' | sed 's/.*mountpoint="\([^"]*\)".*/    \1/' | sort -u | head -12
@@ -134,7 +137,7 @@ fi
 
 sec "6. ДОШЛИ ЛИ МЕТРИКИ ДО БАЗЫ"
 # Спрашиваем VM изнутри сети стенда: в образе VM нет шелла, а Grafana — в той же сети.
-if podman ps --format '{{.Names}}' 2>/dev/null | grep -qx grafana; then
+if grep -qx grafana <<< "$(podman ps --format '{{.Names}}' 2>/dev/null)"; then
   vmq() { podman exec grafana wget -q -O - "http://victoria-metrics:8428/api/v1/query?query=$1" 2>&1; }
   q="up%7Bhost%3D%22$HOST_LABEL%22%7D"
   out="$(vmq "$q" | head -c 400)"

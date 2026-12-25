@@ -180,7 +180,17 @@ help_text() {  # help_text БИНАРНИК — вывод справки во �
   # отказ «не знает все семь флагов» не воспроизводится ни на чём: та же проверка из dd37724
   # на синтетической справке такого же объёма называет ровно одно расхождение —
   # remoteWrite.maxDiskUsageKBytes, которого в этой сборке действительно нет (лимит буфера
-  # там называется maxDiskUsagePerURL). Откуда в том запуске взялись «все семь» — не найдено.
+  # там называется maxDiskUsagePerURL).
+  #
+  # ГЛАВНОЕ про этот текст, оно стоило двух ложных отказов на хосте: в скрипте стоит
+  # `set -euo pipefail`, и искать по справке нужно БЕЗ конвейера. `printf '%s' "$help" |
+  # grep -q шаблон` на тексте больше буфера трубы (64 КБ) убивает printf по SIGPIPE: grep -q
+  # выходит на первом совпадении, printf не успевает дописать, pipefail отдаёт статус 141,
+  # и вызывающий читает это как «имени нет» — при том что имя в тексте есть. Ровно так
+  # vmagent v1.159.0 (справка 79 КБ) «не знал» всех семи флагов юнита, а node_exporter,
+  # когда справка из двух форм склеилась в 2×64 КБ, — всех девятнадцати коллекторов.
+  # Поэтому в verify_* стоит here-string (`grep -q шаблон <<< "$help"`), а ниже по порогу —
+  # grep -c: он дочитывает ввод до конца и SIGPIPE не ловит вообще.
   local bin="$1" form out merged=""
   for form in --help -help -h; do
     out="$("$bin" "$form" 2>&1 || true)"
@@ -234,9 +244,12 @@ verify_collectors() {  # verify_collectors БИНАРНИК — имена ко�
     say "    имена коллекторов не сверены; ошибка всплывёт на старте юнита"
     return 0
   fi
+  # Ищем через here-string, а не конвейером `printf … | grep -q`: см. предупреждение у
+  # help_text — на справке больше 64 КБ конвейер с grep -q даёт SIGPIPE на printf, а
+  # pipefail превращает это в «имени нет».
   for c in $NODE_EXPORTER_COLLECTORS; do
     total=$((total + 1))
-    if printf '%s' "$help" | grep -qE "collector\.${c}([^a-z0-9_]|$)"; then
+    if grep -qE "collector\.${c}([^a-z0-9_]|$)" <<< "$help"; then
       matched=$((matched + 1))
     else
       unknown="$unknown $c"
@@ -279,7 +292,8 @@ verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена
   n="$(printf '%s\n' "$names" | grep -c .)"
   for f in $VMAGENT_FLAGS; do
     total=$((total + 1))
-    if printf '%s\n' "$names" | grep -qxF -- "$f"; then matched=$((matched + 1)); else unknown="$unknown $f"; fi
+    # here-string вместо конвейера — см. предупреждение у help_text.
+    if grep -qxF -- "$f" <<< "$names"; then matched=$((matched + 1)); else unknown="$unknown $f"; fi
   done
   if [ -n "$unknown" ]; then
     # См. то же рассуждение в verify_collectors: ноль совпадений из всего списка — признак
@@ -389,7 +403,7 @@ SCRAPE_CFG="$(render "$SCRAPE_TEMPLATE")"
 BB_UNIT=""
 if [ "$NEED_BLACKBOX" = 1 ]; then BB_UNIT="$(render "$ROOT/deploy/systemd/blackbox-exporter.service")"; fi
 for chunk in "$NODE_UNIT" "$VM_UNIT" "$SCRAPE_CFG" "$BB_UNIT"; do
-  if printf '%s' "$chunk" | grep -q '@[A-Z_]*@'; then
+  if grep -q '@[A-Z_]*@' <<< "$chunk"; then
     echo "остались неподставленные плейсхолдеры — правьте deploy/host.env, а не шаблон:" >&2
     printf '%s\n' "$chunk" | grep '@[A-Z_]*@' | sed 's/^/  /' >&2
     exit 1
