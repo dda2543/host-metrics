@@ -228,17 +228,33 @@ verify_collectors() {  # verify_collectors БИНАРНИК — имена ко�
   # Ищем без ведущих дефисов: kingpin печатает флаги коллекторов в форме
   # `--[no-]collector.cpu`, и поиск по «--collector.cpu» не нашёл бы ни одного имени.
   # Граница слова нужна, чтобы `cpu` не находилось внутри `cpufreq`.
-  local bin="$1" help unknown="" c
+  local bin="$1" help unknown="" c total=0 matched=0
   if ! help="$(help_text "$bin")"; then
     say "ВНИМАНИЕ: $bin не выдал список флагов ни на --help, ни на -help, ни на -h —"
     say "    имена коллекторов не сверены; ошибка всплывёт на старте юнита"
     return 0
   fi
   for c in $NODE_EXPORTER_COLLECTORS; do
-    printf '%s' "$help" | grep -qE "collector\.${c}([^a-z0-9_]|$)" || unknown="$unknown $c"
+    total=$((total + 1))
+    if printf '%s' "$help" | grep -qE "collector\.${c}([^a-z0-9_]|$)"; then
+      matched=$((matched + 1))
+    else
+      unknown="$unknown $c"
+    fi
   done
   if [ -n "$unknown" ]; then
-    echo "эта сборка node_exporter не знает коллекторов:$unknown" >&2
+    # Ноль совпадений из всего списка — это почти никогда «сборка без коллекторов»: у
+    # node_exporter их десятки в любой поставке. Гораздо вероятнее, что в справку попало не
+    # то, что печатает терминал, и сказать это надо прямо: «не знает» по пустому захвату
+    # отправляет править не тот файл.
+    if [ "$matched" = 0 ]; then
+      echo "ни одного совпадения из $total имён коллекторов — справка прочитана не целиком," >&2
+      echo "  это не «сборка без коллекторов»; ниже — что именно попало в захват:" >&2
+    else
+      echo "эта сборка node_exporter не знает коллекторов:$unknown" >&2
+    fi
+    echo "  в захвате ${#help} байт, строк со флагами $(printf '%s\n' "$help" | grep -cE '^[[:space:]]*--?[a-z[]'), имён collector.* $(printf '%s\n' "$help" | grep -oE 'collector\.[a-z0-9_]+' | sort -u | wc -l)" >&2
+    help_form_probe "$bin"
     echo "  список имён этой версии: $bin --help 2>&1 | grep -o 'collector\\.[a-z_]*' | sort -u" >&2
     echo "  правьте NODE_EXPORTER_COLLECTORS в deploy/host.env, а не шаблон юнита" >&2
     exit 1
@@ -253,7 +269,7 @@ VMAGENT_FLAGS="promscrape.config promscrape.configCheckInterval httpListenAddr \
 remoteWrite.url remoteWrite.tmpDataPath remoteWrite.maxDiskUsagePerURL memory.allowedBytes"
 
 verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена флагов против справки этой сборки
-  local bin="$1" names unknown="" f n
+  local bin="$1" names unknown="" f n total=0 matched=0
   names="$(help_flag_names "$bin")"
   if [ -z "$names" ]; then
     say "ВНИМАНИЕ: $bin не выдал список флагов ни на --help, ни на -help, ни на -h —"
@@ -262,11 +278,19 @@ verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена
   fi
   n="$(printf '%s\n' "$names" | grep -c .)"
   for f in $VMAGENT_FLAGS; do
-    printf '%s\n' "$names" | grep -qxF -- "$f" || unknown="$unknown $f"
+    total=$((total + 1))
+    if printf '%s\n' "$names" | grep -qxF -- "$f"; then matched=$((matched + 1)); else unknown="$unknown $f"; fi
   done
   if [ -n "$unknown" ]; then
-    echo "эта сборка vmagent не знает флагов:$unknown" >&2
-    echo "  в справке $n имён; по формам справки:" >&2
+    # См. то же рассуждение в verify_collectors: ноль совпадений из всего списка — признак
+    # того, что справку мы не прочитали, а не того, что сборка без флагов.
+    if [ "$matched" = 0 ]; then
+      echo "ни одного совпадения из $total флагов — справка прочитана не целиком," >&2
+      echo "  это не «сборка без флагов»; ниже — что именно попало в захват:" >&2
+    else
+      echo "эта сборка vmagent не знает флагов:$unknown" >&2
+    fi
+    echo "  совпало $matched из $total; в справке $n имён; по формам справки:" >&2
     help_form_probe "$bin"
     echo "  список флагов этой версии: $bin -help 2>&1 | grep -oE '^[[:space:]]*-[a-zA-Z0-9._-]+' | sort -u" >&2
     echo "  правьте ExecStart в deploy/systemd/vmagent.service под свою сборку" >&2
