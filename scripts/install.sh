@@ -166,6 +166,28 @@ dry_bin() {  # dry_bin ЧТО ПУТЬ АРХИВ STEM — наличие бин
   fi
 }
 
+help_text() {  # help_text БИНАРНИК — вывод справки в той форме, которую сборка понимает
+  # Стек аргументов у наших бинарников разный: node_exporter на kingpin, vmagent на Go-flag,
+  # и форму «--help» они понимают по-разному. На хосте 2026-12-25 vmagent v1.159.0 на `--help`
+  # выдал текст, в котором не нашлось ни одного из семи известных флагов юнита, — проверка
+  # объявила их неизвестными. Поэтому перебираем --help, -help и -h и берём тот вывод,
+  # который похож на список флагов: не меньше пяти строк, начинающихся с дефиса.
+  # Порог нужен ровно затем, чтобы текст ошибки («flag provided but not defined») не сошёл
+  # за справочник: сверять имена по пустоте — значит врать в обе стороны сразу.
+  local bin="$1" form out
+  for form in --help -help -h; do
+    out="$("$bin" "$form" 2>&1 || true)"
+    # Строка флага: `-httpListenAddr`, `--web.listen-address` или форма kingpin
+    # `--[no-]collector.cpu`. Строки ошибки («flag provided but not defined») под шаблон не
+    # попадают — на них и держится порог.
+    if [ "$(printf '%s\n' "$out" | grep -cE '^[[:space:]]*--?[a-z[]')" -ge 5 ]; then
+      printf '%s' "$out"
+      return 0
+    fi
+  done
+  return 1
+}
+
 verify_collectors() {  # verify_collectors БИНАРНИК — имена коллекторов против --help этой сборки
   # Смысл: юнит собирается как `--collector.disable-defaults --collector.<имя> …`, и
   # node_exporter на неизвестном флаге не стартует вообще — опечатка в host.env выглядит
@@ -176,9 +198,9 @@ verify_collectors() {  # verify_collectors БИНАРНИК — имена ко�
   # `--[no-]collector.cpu`, и поиск по «--collector.cpu» не нашёл бы ни одного имени.
   # Граница слова нужна, чтобы `cpu` не находилось внутри `cpufreq`.
   local bin="$1" help unknown="" c
-  help="$("$bin" --help 2>&1 || true)"
-  if [ -z "$help" ]; then
-    say "ВНИМАНИЕ: $bin --help не ответил — имена коллекторов не сверены, ошибка всплывёт на старте юнита"
+  if ! help="$(help_text "$bin")"; then
+    say "ВНИМАНИЕ: $bin не выдал список флагов ни на --help, ни на -help, ни на -h —"
+    say "    имена коллекторов не сверены; ошибка всплывёт на старте юнита"
     return 0
   fi
   for c in $NODE_EXPORTER_COLLECTORS; do
@@ -201,9 +223,9 @@ remoteWrite.url remoteWrite.tmpDataPath remoteWrite.maxDiskUsageKBytes memory.al
 
 verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена флагов против --help этой сборки
   local bin="$1" help unknown="" f
-  help="$("$bin" --help 2>&1 || true)"
-  if [ -z "$help" ]; then
-    say "ВНИМАНИЕ: $bin --help не ответил — флаги vmagent не сверены, ошибка всплывёт на старте юнита"
+  if ! help="$(help_text "$bin")"; then
+    say "ВНИМАНИЕ: $bin не выдал список флагов ни на --help, ни на -help, ни на -h —"
+    say "    флаги vmagent не сверены; ошибка всплывёт на старте юнита"
     return 0
   fi
   for f in $VMAGENT_FLAGS; do
@@ -211,7 +233,7 @@ verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена
   done
   if [ -n "$unknown" ]; then
     echo "эта сборка vmagent не знает флагов:$unknown" >&2
-    echo "  список флагов этой версии: $bin --help 2>&1 | grep -o '^-[^ ]*' | sort -u" >&2
+    echo "  список флагов этой версии: $bin -help 2>&1 | grep -oE '^[[:space:]]*-[a-zA-Z0-9._-]+' | sort -u" >&2
     echo "  правьте ExecStart в deploy/systemd/vmagent.service под свою сборку" >&2
     exit 1
   fi
