@@ -11,7 +11,8 @@ ExecStart=@VMAGENT_BIN@ \
   -httpListenAddr=127.0.0.1:8429 \
   -remoteWrite.url=@VM_WRITE_URL@ \
   -remoteWrite.tmpDataPath=@VMAGENT_STATE_DIR@/buffer \
-  -remoteWrite.maxDiskUsageKBytes=@VMAGENT_BUFFER_KB@
+  -remoteWrite.maxDiskUsageKBytes=@VMAGENT_BUFFER_KB@ \
+  -memory.allowedBytes=@VMAGENT_MEMORY_ALLOWED_BYTES@
 
 Restart=always
 RestartSec=5s
@@ -20,6 +21,13 @@ RestartSec=5s
 # ProtectSystem=strict делает ФС только для чтения; писать vmagentу некуда, кроме буфера,
 # поэтому ReadWritePaths — единственная разметка на запись. ProtectHome здесь не ставим:
 # каталог состояния лежит внутри $HOME, и read-only bind на /home перекроет буфер.
+#
+# --- память: предел объявлен дважды, и оба места обязаны быть согласованы ---
+# MemoryMax — потолок cgroup. -memory.allowedBytes в ExecStart — предел, который vmagent
+# объявляет себе сам; без него он оценивает доступную память по MemTotal всей машины и на
+# машине с 8 GB «разрешает» себе гигабайты, а cgroup на 128M прибьёт процесс OOM-kill'ом
+# вместо того, чтобы процесс ужал кэш. Значения согласовывает install.sh
+# (VMAGENT_MEMORY_ALLOWED_MB, предупреждение, если allowed > MemoryMax).
 MemoryMax=@VMAGENT_MEMORY_LIMIT@
 NoNewPrivileges=true
 ProtectSystem=strict

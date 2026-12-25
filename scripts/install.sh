@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
 # install.sh — поставить роль host-metrics на хост: node_exporter + vmagent (+ blackbox для llm).
 #
+#   bash scripts/60-fetch-binaries.sh --node-tag <т> --vm-tag <т>   # бинарники в ~/.local/bin
+#   bash scripts/install.sh --role monitoring-host --dry-run        # что будет, без записи
+#   bash scripts/install.sh --role monitoring-host                  # бинарники уже в каталоге
 #   bash scripts/install.sh --role server \
-#        --node-tarball    ~/downloads/node_exporter-<ver>.linux-arm64.tar.gz \
-#        --vmagent-tarball ~/downloads/vmagent-linux-arm64-<ver>.tar.gz
-#   bash scripts/install.sh --role monitoring-host --dry-run     # показать, что будет
-#   bash scripts/install.sh --uninstall                          # остановить и убрать юниты
+#        --node-tarball    ~/downloads/node_exporter-<ver>.linux-amd64.tar.gz \
+#        --vmagent-tarball  ~/downloads/vmagent-linux-amd64-<ver>.tar.gz
+#   bash scripts/install.sh --uninstall                            # остановить и убрать юниты
 #
 # Root не нужен: юниты пользовательские (~/.config/systemd/user), бинарники в $HOME/.local/bin.
 # Root нужен человеку на одно — nft-правило на сервере мониторинга; скрипт его рендерит и
-# подсказывает команду.
+# подсказывает команду (на хосте стенда, где VM достается по loopback, правило не применяется).
 #
 # Версию не назначает репозиторий: она читается из бинарника, архитектура сверяется с хостом.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/binarch.sh"
 ROOT="$(dirname "$HERE")"
 UNIT_DIR="$HOME/.config/systemd/user"
 CONF_DIR="$HOME/.config/host-metrics"
@@ -24,7 +27,7 @@ NODE_TARBALL=""; VMAGENT_TARBALL=""; BLACKBOX_TARBALL=""
 NODE_BIN=""; VMAGENT_BIN=""; BLACKBOX_BIN=""
 DRY=0; UNINSTALL=0; ROLE_CLI=""
 
-usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --role)            ROLE_CLI="${2:?--role: monitoring-host | server | llm-server | k8s-cluster}"; shift 2;;
@@ -60,6 +63,12 @@ if [ -n "$ROLE_CLI" ]; then ROLE="$ROLE_CLI"; fi
 : "${VMAGENT_BIN_DIR:=$HOME/.local/bin}"
 : "${VMAGENT_STATE_DIR:=$HOME/.local/state/vmagent}"
 : "${VMAGENT_MEMORY_LIMIT:=128M}"
+# Сколько памяти vmagent разрешает себе сам (флаг -memory.allowedBytes). По умолчанию он
+# оценивает доступную память по MemTotal всей машины, а не по потолку юнита: на машине с
+# 8 GB это «можно ~3 GB» при MemoryMax=128M, и под нагрузкой процесс упирается в cgroup и
+# получает OOM-kill вместо того, чтобы просто ужать кэш. Предел объявлен дважды и
+# согласован; 0 — вернуть автоповедение конкретной сборки (смысл 0 сверьте по --help).
+: "${VMAGENT_MEMORY_ALLOWED_MB:=96}"
 : "${VMAGENT_BUFFER_KB:=2097152}"
 : "${VMAGENT_SCRAPE_INTERVAL:=30s}"
 : "${VM_WRITE_URL:=http://127.0.0.1:8428/api/v1/write}"
@@ -71,6 +80,26 @@ HOST_LABEL="${HOST_LABEL:-$(hostname -s 2>/dev/null || echo host)}"
 
 COLLECTOR_ARGS=""
 for c in $NODE_EXPORTER_COLLECTORS; do COLLECTOR_ARGS="$COLLECTOR_ARGS --collector.$c"; done
+
+to_mb() {  # to_mb 128M | 1G | 1048576 → мегабайты; нужно, чтобы сравнить два лимита между собой
+  case "$1" in
+    *[Gg]) printf '%s' "$(( ${1%[Gg]} * 1024 ))";;
+    *[Mm]) printf '%s' "${1%[Mm]}";;
+    *)     printf '%s' "$(( ${1:-0} / 1048576 ))";;
+  esac
+}
+
+case "$VMAGENT_MEMORY_ALLOWED_MB" in
+  ''|*[!0-9]*)
+    echo "VMAGENT_MEMORY_ALLOWED_MB — целое число мегабайт (0 = автоповедение сборки), а не '$VMAGENT_MEMORY_ALLOWED_MB'" >&2
+    exit 2;;
+esac
+VMAGENT_MEMORY_ALLOWED_BYTES=$(( VMAGENT_MEMORY_ALLOWED_MB * 1048576 ))
+if [ "$VMAGENT_MEMORY_ALLOWED_MB" -gt 0 ] \
+   && [ "$(to_mb "$VMAGENT_MEMORY_LIMIT")" -lt "$VMAGENT_MEMORY_ALLOWED_MB" ]; then
+  echo "ВНИМАНИЕ: VMAGENT_MEMORY_ALLOWED_MB=$VMAGENT_MEMORY_ALLOWED_MB больше MemoryMax=$VMAGENT_MEMORY_LIMIT —" >&2
+  echo "          процесс упрётся в cgroup и получит OOM-kill раньше собственного предела" >&2
+fi
 
 if [ "$UNINSTALL" = 1 ]; then
   say "останавливаем юниты роли '$ROLE' (бинарники и буфер в \$HOME остаются — удаляйте сами)"
@@ -95,26 +124,46 @@ case "$ROLE" in
 esac
 
 # --- бинарники ---
-check_bin() {  # check_bin ПУТЬ — версия и goarch против uname -m
-  local bin="$1" ver goarch hostarch
+check_bin() {  # check_bin ПУТЬ — архитектура против хоста (см. binarch.sh), затем версия
+  local bin="$1" ver arch hostarch
   if [ ! -x "$bin" ]; then echo "нет исполняемого бинарника: $bin (нужен --*-tarball или --*-bin)" >&2; exit 1; fi
-  ver="$("$bin" --version 2>&1 | head -1)"
-  goarch="$(printf '%s' "$ver" | sed -n 's/.*goarch: \([a-z0-9_]*\).*/\1/p')"
-  hostarch="$(uname -m)"
-  case "$hostarch" in
-    aarch64) hostarch=arm64;; x86_64) hostarch=amd64;;
-    armv7l|armv6l) hostarch=arm;; i386|i686) hostarch=386;;
+  # Архитектура — до запуска бинарника: спрашивать версию у сборки чужой архитектуры бессмысленно,
+  # она либо не запустится вовсе («Exec format error»), либо — как под Rosetta — пришибёт сигналом
+  # уже свой скрипт, и вместо «возьмите сборку amd64» человек увидит код возврата 133.
+  arch="$(bin_arch "$bin")"
+  hostarch="$(host_arch)"
+  case "$arch" in
+    неизвестно|нет-файла)
+      say "ВНИМАНИЕ: архитектура бинарника не опознана по ELF-заголовку — сверьте вручную (uname -m=$hostarch)";;
+    "$hostarch") : ;;
+    *)
+      echo "архитектура бинарника ($arch) не совпадает с хостом ($hostarch) — возьмите сборку $hostarch" >&2
+      echo "  бинарник: $bin" >&2
+      exit 1;;
   esac
-  if [ -n "$goarch" ] && [ "$goarch" != "$hostarch" ]; then
-    case "$hostarch" in
-      arm64|amd64|arm|386)
-        echo "архитектура бинарника ($goarch) не совпадает с хостом ($hostarch) — возьмите правильную сборку" >&2
-        exit 1;;
-      *) say "ВНИМАНИЕ: не смогли сверить архитектуру (uname -m=$hostarch, goarch=$goarch) — проверьте вручную.";;
-    esac
-  fi
+  ver="$("$bin" --version 2>&1 | head -1 || true)"
   say "  $bin"
-  say "    $(printf '%s' "$ver" | cut -c1-100)"
+  say "    $(printf '%s' "$ver" | cut -c1-100)  [архитектура: $arch]"
+}
+
+dry_bin() {  # dry_bin ЧТО ПУТЬ АРХИВ STEM — наличие бинарника в --dry-run, словами
+  local what="$1" bin="$2" tarball="$3" stem="$4" arch
+  if [ -n "$tarball" ]; then
+    say "  $what: из архива $tarball"
+    say "    в --dry-run архив не распаковывается: версия, архитектура и имена коллекторов"
+    say "    сверятся при установке"
+  elif [ -x "$bin" ]; then
+    arch="$(bin_arch "$bin")"
+    say "  $what: $bin"
+    say "    $("$bin" --version 2>&1 | head -1 | cut -c1-96 || true)  [архитектура: $arch]"
+    if [ "$arch" != "$(host_arch)" ]; then
+      say "    !!! архитектура $arch, а хост $(host_arch) — установка это не примет"
+    fi
+  else
+    say "  $what: НЕТ ($bin)"
+    say "    принести: bash scripts/60-fetch-binaries.sh --node-tag <т> --vm-tag <т>"
+    say "    или аргументы --$stem-tarball PATH / --$stem-bin PATH"
+  fi
 }
 
 verify_collectors() {  # verify_collectors БИНАРНИК — имена коллекторов против --help этой сборки
@@ -144,6 +193,31 @@ verify_collectors() {  # verify_collectors БИНАРНИК — имена ко�
   say "    коллекторы сверены с --help:$NODE_EXPORTER_COLLECTORS"
 }
 
+# Флаги vmagent, которые юнит ставит в ExecStart. Смысл тот же, что у verify_collectors:
+# на неизвестном флаге vmagent не стартует, и опечатка выглядела бы как краш-цикл юнита.
+# Имена метрик самоощущения vmagent этим не проверяются — только то, что он примет запуск.
+VMAGENT_FLAGS="promscrape.config promscrape.configCheckInterval httpListenAddr \
+remoteWrite.url remoteWrite.tmpDataPath remoteWrite.maxDiskUsageKBytes memory.allowedBytes"
+
+verify_vmagent_flags() {  # verify_vmagent_flags БИНАРНИК — имена флагов против --help этой сборки
+  local bin="$1" help unknown="" f
+  help="$("$bin" --help 2>&1 || true)"
+  if [ -z "$help" ]; then
+    say "ВНИМАНИЕ: $bin --help не ответил — флаги vmagent не сверены, ошибка всплывёт на старте юнита"
+    return 0
+  fi
+  for f in $VMAGENT_FLAGS; do
+    printf '%s' "$help" | grep -qF -- "-$f" || unknown="$unknown $f"
+  done
+  if [ -n "$unknown" ]; then
+    echo "эта сборка vmagent не знает флагов:$unknown" >&2
+    echo "  список флагов этой версии: $bin --help 2>&1 | grep -o '^-[^ ]*' | sort -u" >&2
+    echo "  правьте ExecStart в deploy/systemd/vmagent.service под свою сборку" >&2
+    exit 1
+  fi
+  say "    флаги vmagent сверены с --help"
+}
+
 unpack() {  # unpack АРХИВ КАТАЛОГ ШАБЛОН_ИМЕНИ — распаковать и вернуть путь к бинарнику
   local tarball="$1" destdir="$2" pattern="$3" tmp src name
   if [ ! -f "$tarball" ]; then echo "нет архива: $tarball" >&2; exit 1; fi
@@ -169,19 +243,38 @@ say "бинарники:"
 
 if [ -n "$NODE_TARBALL" ]; then NODE_BIN="$(unpack "$NODE_TARBALL" "$NODE_EXPORTER_BIN_DIR" node_exporter)"; fi
 if [ -z "$NODE_BIN" ]; then NODE_BIN="$NODE_EXPORTER_BIN_DIR/node_exporter"; fi
-if [ "$DRY" = 0 ]; then check_bin "$NODE_BIN"; verify_collectors "$NODE_BIN"; fi
 
 if [ -n "$VMAGENT_TARBALL" ]; then VMAGENT_BIN="$(unpack "$VMAGENT_TARBALL" "$VMAGENT_BIN_DIR" 'vmagent*')"; fi
 if [ -z "$VMAGENT_BIN" ]; then
-  # в релизных архивах VictoriaMetrics бинарник называется vmagent-prod
-  if [ -x "$VMAGENT_BIN_DIR/vmagent-prod" ]; then VMAGENT_BIN="$VMAGENT_BIN_DIR/vmagent-prod"; else VMAGENT_BIN="$VMAGENT_BIN_DIR/vmagent"; fi
+  # Бинарник VictoriaMetrics в разных поставках называется то vmagent, то vmagent-prod, то
+  # vmagent-linux-amd64-prod — поэтому поиск по префиксу. Иначе повторный запуск install.sh
+  # («применить правку host.env») не нашёл бы то, что поставил первый, и сказал бы «нет бинарника».
+  for cand in "$VMAGENT_BIN_DIR"/vmagent*; do
+    case "$cand" in *'*'*) continue;; esac   # глоб не сработал — такого файла нет
+    if [ -x "$cand" ]; then VMAGENT_BIN="$cand"; break; fi
+  done
+  : "${VMAGENT_BIN:=$VMAGENT_BIN_DIR/vmagent}"
 fi
-if [ "$DRY" = 0 ]; then check_bin "$VMAGENT_BIN"; fi
 
-if [ "$NEED_BLACKBOX" = 1 ]; then
-  if [ -n "$BLACKBOX_TARBALL" ]; then BLACKBOX_BIN="$(unpack "$BLACKBOX_TARBALL" "$NODE_EXPORTER_BIN_DIR" blackbox_exporter)"; fi
-  if [ -z "$BLACKBOX_BIN" ]; then BLACKBOX_BIN="$NODE_EXPORTER_BIN_DIR/blackbox_exporter"; fi
-  if [ "$DRY" = 0 ]; then check_bin "$BLACKBOX_BIN"; fi
+if [ -n "$BLACKBOX_TARBALL" ]; then BLACKBOX_BIN="$(unpack "$BLACKBOX_TARBALL" "$NODE_EXPORTER_BIN_DIR" blackbox_exporter)"; fi
+if [ -z "$BLACKBOX_BIN" ]; then BLACKBOX_BIN="$NODE_EXPORTER_BIN_DIR/blackbox_exporter"; fi
+
+# В --dry-run бинарник не обязателен: юниты можно посмотреть и без него. Но пустая строка после
+# «бинарники:» читалась как «всё на месте» — на хосте 2026-12-25 так и прошло: рендер напечатан,
+# а ставить нечего. Поэтому отсутствие пишется словами, а если бинарник всё-таки есть — здесь же
+# сверяются имена коллекторов и флаги (обе проверки только спрашивают бинарник, ничего не меняют).
+if [ "$DRY" = 1 ]; then
+  dry_bin node_exporter "$NODE_BIN" "$NODE_TARBALL" node
+  if [ -x "$NODE_BIN" ]; then verify_collectors "$NODE_BIN"; fi
+  dry_bin vmagent "$VMAGENT_BIN" "$VMAGENT_TARBALL" vmagent
+  if [ -x "$VMAGENT_BIN" ]; then verify_vmagent_flags "$VMAGENT_BIN"; fi
+  if [ "$NEED_BLACKBOX" = 1 ]; then dry_bin blackbox_exporter "$BLACKBOX_BIN" "$BLACKBOX_TARBALL" blackbox; fi
+else
+  check_bin "$NODE_BIN"
+  verify_collectors "$NODE_BIN"
+  check_bin "$VMAGENT_BIN"
+  verify_vmagent_flags "$VMAGENT_BIN"
+  if [ "$NEED_BLACKBOX" = 1 ]; then check_bin "$BLACKBOX_BIN"; fi
 fi
 
 # --- рендер ---
@@ -195,6 +288,7 @@ render() {
       -e "s|@VMAGENT_STATE_DIR@|$VMAGENT_STATE_DIR|g" \
       -e "s|@VMAGENT_MEMORY_LIMIT@|$VMAGENT_MEMORY_LIMIT|g" \
       -e "s|@VMAGENT_BUFFER_KB@|$VMAGENT_BUFFER_KB|g" \
+      -e "s|@VMAGENT_MEMORY_ALLOWED_BYTES@|$VMAGENT_MEMORY_ALLOWED_BYTES|g" \
       -e "s|@VMAGENT_SCRAPE_INTERVAL@|$VMAGENT_SCRAPE_INTERVAL|g" \
       -e "s|@VM_WRITE_URL@|$VM_WRITE_URL|g" \
       -e "s|@HOST_LABEL@|$HOST_LABEL|g" \
@@ -281,5 +375,7 @@ else
   say "    sudo nft -f $BUILD/ingress-guard.nft"
 fi
 say ""
-say "Дальше: PublishPort у VM в основном репозитории ($VM_WRITE_ADDR:$VM_WRITE_PORT) и проверка:"
-say "bash scripts/check.sh --role $ROLE"
+say "Дальше — проверка роли: bash scripts/check.sh --role $ROLE"
+say "Порт приёма ($VM_WRITE_HOST:$VM_WRITE_PORT) публикует сам стенд: значение адреса и его"
+say "граница — решение основного репозитория (VM_WRITE_ADDR, ingress-guard, TLS), здесь они"
+say "не задаются, а фактическое опубликование видно по `podman ps` и в разделе 5 check.sh."

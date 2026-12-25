@@ -11,6 +11,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$HERE")"
+. "$HERE/binarch.sh"
 ROLE_CLI=""
 if [ "${1:-}" = "--role" ]; then ROLE_CLI="${2:-}"; fi
 
@@ -20,6 +21,8 @@ if [ "${1:-}" = "--role" ]; then ROLE_CLI="${2:-}"; fi
 if [ -n "$ROLE_CLI" ]; then ROLE="$ROLE_CLI"; fi
 : "${ROLE:=monitoring-host}"
 : "${NODE_EXPORTER_LISTEN:=127.0.0.1:9100}"
+: "${NODE_EXPORTER_BIN_DIR:=$HOME/.local/bin}"
+: "${VMAGENT_BIN_DIR:=$HOME/.local/bin}"
 : "${VMAGENT_STATE_DIR:=$HOME/.local/state/vmagent}"
 : "${VM_WRITE_URL:=http://127.0.0.1:8428/api/v1/write}"
 HOST_LABEL="${HOST_LABEL:-$(hostname -s 2>/dev/null || echo host)}"
@@ -35,6 +38,20 @@ sec "1. ЮНИТЫ (роль: $ROLE)"
 for u in node-exporter vmagent; do
   printf '  %-16s %s\n' "$u" "$(systemctl --user is-active $u.service 2>&1) / $(systemctl --user is-enabled $u.service 2>&1)"
 done
+# Бинарники — рядом с юнитами: «inactive / not-found» одинаково выглядит и когда бинарник
+# не принесли, и когда юнит просто не включили, а починки у этих случаев разные.
+found_bins=""
+for cand in "$NODE_EXPORTER_BIN_DIR/node_exporter" "$VMAGENT_BIN_DIR"/vmagent*; do
+  case "$cand" in *'*'*) continue;; esac   # глоб не сработал — такого файла нет
+  if [ -x "$cand" ]; then
+    found_bins="$found_bins $(basename "$cand")"
+    printf '  %-16s %s  [архитектура %s]\n' "$(basename "$cand")" "$cand" "$(bin_arch "$cand")"
+  fi
+done
+if [ -z "$found_bins" ]; then
+  printf '  бинарников нет ни в %s, ни в %s — ставить нечего:\n' "$NODE_EXPORTER_BIN_DIR" "$VMAGENT_BIN_DIR"
+  printf '    bash scripts/60-fetch-binaries.sh --node-tag <т> --vm-tag <т>\n'
+fi
 for u in node-exporter vmagent; do
   err="$(journalctl --user -u "$u.service" -p err -n 1 --no-pager -o cat 2>/dev/null)"
   if [ -n "$err" ]; then printf '  %s: %s\n' "$u" "$err"; fi
@@ -58,6 +75,8 @@ sec "3. ЧТО ОТДАЁТ node_exporter"
 METRICS="$(fetch "http://$NODE_EXPORTER_LISTEN/metrics" || true)"
 if [ -z "$METRICS" ]; then
   echo "  !!! /metrics не отвечает — дальше идти некуда, смотрите раздел 1."
+  echo "      бинарников нет там же → bash scripts/60-fetch-binaries.sh --node-tag <т> --vm-tag <т>"
+  echo "      бинарники есть → systemctl --user status node-exporter; архитектура и флаги — install.sh"
   exit 1
 fi
 printf '  версия: %s\n' "$(printf '%s\n' "$METRICS" | grep -m1 '^node_exporter_build_info' | sed 's/.*version="\([^"]*\)".*/\1/')"
@@ -142,8 +161,9 @@ cat <<'EOF'
      или каталог буфера недоступен на запись (ProtectSystem=strict + ReadWritePaths).
   2. слушает не loopback → правьте NODE_EXPORTER_LISTEN в host.env: наружу из машины ничего
      не торчит, кроме исходящего remote_write.
-  3. vmagent жив, но стенда не достает → PublishPort у VM не опубликован на адрес в VLAN,
-     либо ingress-guard.nft не применён, либо VLAN не маршрутизируется.
+  3. vmagent жив, но стенда не достает → порт приёма не опубликован (PublishPort у VM — это
+     основной репозиторий), либо VLAN не маршрутизируется, либо ingress-guard.nft режет
+     раньше. На хосте самого стенда правило не применяется: там поток идёт по loopback.
   4. достает, а в базе пусто → VM отвергает запись (TLS/формат); смотрите ошибки vmagent в
      разделе 4 и логи VM.
 EOF
