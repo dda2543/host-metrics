@@ -219,20 +219,34 @@ else
 fi
 
 # --- входящая граница стенда: рендерим, применяет человек ---
+# Правило нужно ТОЛЬКО там, где порт приёма метрик смотрит в сеть: оно разрешает запись
+# подсети VLAN и запрещает всем остальным. Когда VM достают по loopback (стенд на этой же
+# машине — роль monitoring-host), входящего порта для этого потока нет вовсе, а применение
+# правила на хосте стенда ограничило бы и тех, кто уже пишет сейчас: halogen-сервер шлёт
+# remote_write из локальной сети, а не из подсети VLAN, и `drop` в правиле выключил бы его
+# метрики. Поэтому для loopback-адреса записи блок пропускается и объясняется почему.
 render_guard() { sed -e "s|@MONITOR_SUBNET@|$MONITOR_SUBNET|g" -e "s|@VM_WRITE_PORT@|$VM_WRITE_PORT|g" "$1"; }
+VM_WRITE_HOST="$(printf '%s' "$VM_WRITE_URL" | sed -e 's|^[a-z]*://||' -e 's|/.*||' -e 's|:.*||')"
+GUARD_APPLIES=1
+case "$VM_WRITE_HOST" in 127.0.0.1|localhost|::1|\[::1\]) GUARD_APPLIES=0;; esac
 say ""
-if [ "$DRY" = 1 ]; then
+if [ "$GUARD_APPLIES" = 0 ]; then
+  say "ВХОДЯЩАЯ ГРАНИЦА не применяется: VM достается по loopback ($VM_WRITE_HOST), нового"
+  say "входящего порта этот поток не создаёт. Правило «писать разрешено только подсети"
+  say "$MONITOR_SUBNET» на этом хосте наоборот ломает существующую запись — те, кто шлёт"
+  say "метрики из локальной сети, в неё не попадают. Граница порта приёма — решение"
+  say "основного репозитория (VM_WRITE_ADDR в deploy/host.env стенда)."
+elif [ "$DRY" = 1 ]; then
   say "nft-правило было бы таким:"
   render_guard "$ROOT/deploy/nftables/ingress-guard.nft" | sed 's/^/  | /'
   say ""
-fi
-if [ "$DRY" = 0 ]; then
+else
   mkdir -p "$BUILD"
   render_guard "$ROOT/deploy/nftables/ingress-guard.nft" > "$BUILD/ingress-guard.nft"
+  say "ВХОДЯЩАЯ ГРАНИЦА (нужна только там, где стоит VM): писать в VM разрешено подсети"
+  say "$MONITOR_SUBNET, остальным — отказ. Это root, применяет человек:"
+  say "    sudo nft -f $BUILD/ingress-guard.nft"
 fi
-say "ВХОДЯЩАЯ ГРАНИЦА (нужна только там, где стоит VM): писать в VM разрешено подсети"
-say "$MONITOR_SUBNET, остальным — отказ. Это root, применяет человек:"
-say "    sudo nft -f $BUILD/ingress-guard.nft"
 say ""
 say "Дальше: PublishPort у VM в основном репозитории ($VM_WRITE_ADDR:$VM_WRITE_PORT) и проверка:"
 say "bash scripts/check.sh --role $ROLE"
